@@ -1,44 +1,56 @@
-# ZEISS CALYPSO File Watcher – prototype
+# ZEISS CALYPSO measurement collector – phase 1 prototype
 
-Minimal .NET 10 console app: watches a folder, detects new CALYPSO measurement files, parses them and
-prints the result. **No NuGet packages, no database, no START/END matching, source files are never modified.**
+Watches one folder per measuring machine for CALYPSO `{DMC}start.txt` / `{DMC}end.txt` files, pairs them into
+measurements (**T3 start, T4 end**), saves them, and archives the TXT files.
+.NET 10 console app, **no NuGet packages**. Storage is a local JSON file shaped exactly like the future MS SQL
+table (`sql/CreateCalypsoMeasurement.sql`).
 
-## Run
+## Try it on your PC
 
-```bash
-dotnet run
-```
-Watches `C:\ZeissTest` (created if missing). Another folder: `dotnet run -- "D:\Some\Folder"`. Stop with **Ctrl+C**.
-
-## File format
-
-| | Example |
-|---|---|
-| File name | `45320306810000000000z09052314150853start.txt` / `…end.txt` → DMC + event type |
-| Content | `14:33:51<TAB>192161` → time (HH:mm:ss) + machine number |
-
-Fields may be separated by a TAB **or** by spaces (real CALYPSO files have been seen with both).
+1. Check `appsettings.json` (defaults: `C:\ZeissTest\192161`, `C:\ZeissTest\192162`, archive and data under `C:\ZeissTest`).
+2. Start the watcher:
+   ```bash
+   dotnet run
+   ```
+3. In a second window, create a sample start + end file (or copy real CALYPSO files into a machine folder):
+   ```bash
+   dotnet run -- --create-test-files
+   ```
+4. Show what was stored:
+   ```bash
+   dotnet run -- --list
+   ```
+Stop the watcher with **Ctrl+C**. Logs: `C:\ZeissTest\Logs`.
 
 ## Files
 
-| File | Responsibility |
-|---|---|
-| `Program.cs` | Entry point: folder argument, Ctrl+C, console output |
-| `MeasurementFileWatcher.cs` | Detection (FileSystemWatcher + periodic rescan), retries, duplicate protection |
-| `MeasurementFileParser.cs` | File name → DMC + event type; content → time + machine |
-| `MeasurementEvent.cs` | The parsed event (record) |
+| Folder | What | Files |
+|---|---|---|
+| `Domain/` | The measurement row and its rules | `CalypsoMeasurement.cs`, `MeasurementFileEvent.cs` |
+| `Application/` | Pairing start/end into rows; storage interface | `MeasurementRecorder.cs`, `IMeasurementRepository.cs` |
+| `Infrastructure/Files/` | Reading, watching, archiving the TXT files | `CalypsoFileParser.cs`, `FolderWatcher.cs`, `FileArchiver.cs` |
+| `Infrastructure/Persistence/` | Local JSON "table" (later: MS SQL) | `JsonMeasurementRepository.cs` |
+| `Infrastructure/Configuration/` | `appsettings.json` | `AppSettings.cs` |
+| `sql/` | Draft table for the MS SQL database | `CreateCalypsoMeasurement.sql` |
+| `docs/` | Open questions for the team | `Phase1-meeting-questions.md` |
 
-## Behaviour
+## How it works
 
-- **Detection:** FileSystemWatcher for immediate events, plus a rescan every 5 s for anything the watcher missed
-  (it can drop events, e.g. on network drives). Only files written after start-up are processed.
-- **Locked / empty / half-written files:** retried every 0.5 s, up to 20 times; then a warning is printed.
-  Files are read without locking them, so CALYPSO is never blocked.
-- **Duplicates:** each file version is processed once, and the same content of the same file is reported once
-  (touching a file does not re-report it). If the file is rewritten with new content (the same DMC measured
-  again), it is reported again. The list is kept in memory, so it starts empty after a restart.
+- **File name** → DMC + start/end. **Content** → time (or date + time) and machine number, separated by TAB or spaces.
+  Without a date in the file, the date is taken from the file's last-modified time (closest day, midnight-safe).
+- **Detection:** FileSystemWatcher per folder + rescan every 5 s. Files already waiting at start-up are processed.
+  A missing folder (network down) is reported and picked up again when it is back.
+- **Reading:** never locks the file; retries while it is locked, empty or half-written. Still invalid after
+  20 tries → moved to `Archive\_errors` with a `.reason.txt`.
+- **Pairing** (same DMC + same machine): start → new row (`Running`); end → completes the latest running start
+  (max. 12 h earlier) → `Completed`. End without start → `EndWithoutStart`. A second start before any end →
+  the first becomes `StartWithoutEnd` (aborted). Repeated files → detected as duplicates.
+- **Archive only after saving:** if saving fails, the file stays in the folder and is retried automatically.
+  `AfterProcessing`: `Archive` (default, → `Archive\{machine}\{date}\`), `Keep`, or `Delete`.
 
-## Extending
+## Next steps (after the meeting)
 
-Subscribe to `MeasurementFileWatcher.MeasurementDetected` – it delivers a `MeasurementEvent`. Saving to a
-database or START/END matching can be added there without touching the detection logic.
+- Confirm the file format (date in the file?), the folder paths and the archive location.
+- Create the MS SQL table; add an SQL implementation of `IMeasurementRepository`
+  (needs the `Microsoft.Data.SqlClient` package).
+- Run it on the agreed PC as a scheduled task / service.

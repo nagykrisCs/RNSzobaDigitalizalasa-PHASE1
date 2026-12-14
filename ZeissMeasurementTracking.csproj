@@ -19,6 +19,8 @@
     <RootNamespace>ZeissMeasurementTracking</RootNamespace>
     <!-- Futás közben keletkező mappák: ne kerüljenek a buildbe / publikálásba. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);calypso-export/**;calypso-work/**;data/**;logs/**;.offline-nuget-source/**</DefaultItemExcludes>
+    <!-- ZeissFileWatcher/ is a separate project (phase 1 prototype) with its own .csproj – not part of this one. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);ZeissFileWatcher/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

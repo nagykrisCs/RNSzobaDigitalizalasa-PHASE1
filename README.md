@@ -4,6 +4,13 @@
 képez, és egy webes **mérőszobatérképen** mutatja, hogy melyik gépen mi mérődik, és mennyi idő van hátra.
 **Kizárólag fiktív adatokkal fejlesztve, éles Bosch-rendszerhez nem kapcsolódik.**
 
+## A repository tartalma
+
+| Mappa | Projekt |
+|---|---|
+| gyökér (`ZeissMeasurementTracking.csproj`) | Mérőszobatérkép-prototípus (web, TV-nézet) – fázis 2 alapja |
+| [`ZeissFileWatcher/`](ZeissFileWatcher/README.md) | **Fázis 1:** CALYPSO start/end fájlok → mérésindulás (T3) és mérésvég (T4), archiválás, SQL-táblaterv, nyitott kérdések |
+
 ## Indítás
 
 **Egy projekt van, NuGet-csomag nélkül** – a vállalati proxy (HTTP 407) mellett is fordul.

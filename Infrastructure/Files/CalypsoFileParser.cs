@@ -1,18 +1,22 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using ZeissFileWatcher.Domain;
 
 namespace ZeissFileWatcher.Infrastructure.Files;
 
+/// <summary>What the content of a CALYPSO file says (no interpretation – the date is resolved later).</summary>
+public sealed record ParsedContent(TimeOnly RawTime, DateTime? ExplicitDateTime, string MachineNumber);
+
 /// <summary>
 /// Reads CALYPSO measurement files.
 ///
-///   File name: {DMC}start.txt or {DMC}end.txt     e.g. 45320306810000000000z09052314150853start.txt
-///   Content:   [date] time  machine               e.g. "14:33:51	192161"  or  "2026-12-14 14:33:51	192161"
+///   File name: {DMC}start.txt / {DMC}end.txt      e.g. 45320306810000000000z09052314150853start.txt
+///   Content:   HH:mm:ss[TAB]machine               e.g. "14:33:51	192161"
 ///
-/// Fields may be separated by TABs or spaces. The date is optional (the exact format is still being decided):
-/// if the file only has a time, the date is taken from the file's last-modified time (the closest day, so a
-/// measurement around midnight still gets the right date). The machine number is optional in the file if the
-/// folder has a machine number configured.
+/// TABs or spaces are accepted as separators (real files have been seen with both). A full date-time at the start
+/// of the line is also accepted, in case CALYPSO can export it later. The machine number may come from the folder
+/// configuration if a file has none.
 /// </summary>
 public static class CalypsoFileParser
 {
@@ -23,35 +27,28 @@ public static class CalypsoFileParser
         ["yyyy-MM-dd HH:mm:ss", "yyyy.MM.dd HH:mm:ss", "yyyy.MM.dd. HH:mm:ss", "yyyy-MM-ddTHH:mm:ss", "dd.MM.yyyy HH:mm:ss"];
     private static readonly string[] TimeFormats = ["HH:mm:ss", "H:mm:ss"];
 
-    /// <summary>DMC and kind from the file name; false for any other file.</summary>
-    public static bool TryParseFileName(string fileName, out string dmcCode, out MeasurementEventKind kind)
+    /// <summary>DMC and event type from the file name; false for any other file.</summary>
+    public static bool TryParseFileName(string fileName, out string dmcId, out MeasurementEventType type)
     {
         // "start" first, so "...start.txt" is never taken for "...end.txt".
-        foreach (var (suffix, k) in new[] { (StartSuffix, MeasurementEventKind.Start), (EndSuffix, MeasurementEventKind.End) })
+        foreach (var (suffix, t) in new[] { (StartSuffix, MeasurementEventType.Start), (EndSuffix, MeasurementEventType.End) })
         {
             if (fileName.Length > suffix.Length && fileName.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
             {
-                dmcCode = fileName[..^suffix.Length].Trim();
-                kind = k;
-                return dmcCode.Length > 0;
+                dmcId = fileName[..^suffix.Length].Trim();
+                type = t;
+                return dmcId.Length > 0;
             }
         }
-        dmcCode = string.Empty;
-        kind = default;
+        dmcId = string.Empty;
+        type = default;
         return false;
     }
 
-    /// <summary>Parses the content. Returns an error message instead of throwing, so an incomplete file can be retried.</summary>
-    public static bool TryParse(string fileName, string content, DateTime fileLastWriteTime, string? folderMachineNumber,
-        out MeasurementFileEvent? result, out string error)
+    /// <summary>Parses the first non-empty line. Returns an error instead of throwing, so an incomplete file can be retried.</summary>
+    public static bool TryParseContent(string content, string? folderMachineNumber, out ParsedContent? result, out string error)
     {
         result = null;
-        if (!TryParseFileName(fileName, out var dmc, out var kind))
-        {
-            error = "Not a start/end file.";
-            return false;
-        }
-
         var line = content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                           .FirstOrDefault(l => l.Length > 0);
         if (line is null)
@@ -61,25 +58,25 @@ public static class CalypsoFileParser
         }
 
         var fields = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        DateTime timestamp;
-        bool dateInferred;
+        TimeOnly time;
+        DateTime? explicitDateTime = null;
         int machineIndex;
 
         if (fields.Length >= 2 && DateTime.TryParseExact($"{fields[0]} {fields[1]}", DateTimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var full))
         {
-            timestamp = full; dateInferred = false; machineIndex = 2;          // "2026-12-14 14:33:51 192161"
+            explicitDateTime = full; time = TimeOnly.FromDateTime(full); machineIndex = 2;
         }
         else if (DateTime.TryParseExact(fields[0], DateTimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out full))
         {
-            timestamp = full; dateInferred = false; machineIndex = 1;          // "2026-12-14T14:33:51 192161"
+            explicitDateTime = full; time = TimeOnly.FromDateTime(full); machineIndex = 1;
         }
-        else if (TimeOnly.TryParseExact(fields[0], TimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
+        else if (TimeOnly.TryParseExact(fields[0], TimeFormats, CultureInfo.InvariantCulture, DateTimeStyles.None, out time))
         {
-            timestamp = ClosestDate(time, fileLastWriteTime); dateInferred = true; machineIndex = 1;   // "14:33:51 192161"
+            machineIndex = 1;
         }
         else
         {
-            error = $"No valid time or date-time at the start of the line: '{line}'";
+            error = $"No valid time (HH:mm:ss) at the start of the line: '{line}'";
             return false;
         }
 
@@ -90,20 +87,18 @@ public static class CalypsoFileParser
             return false;
         }
 
-        result = new MeasurementFileEvent(dmc, kind, timestamp, machine.Trim(), fileName, dateInferred);
+        result = new ParsedContent(time, explicitDateTime, machine.Trim());
         error = string.Empty;
         return true;
     }
 
     /// <summary>
-    /// The day (yesterday / today / tomorrow of the file time) on which this time is closest to the file time.
-    /// All times are stored as plain local factory time (no time zone), like the existing database.
+    /// Identifies one file VERSION: file name + content. The same file seen again (restart, duplicate notification,
+    /// touched without change) has the same fingerprint; overwritten with new content (DMC measured again) it differs.
     /// </summary>
-    private static DateTime ClosestDate(TimeOnly time, DateTime fileLastWriteTime)
+    public static string Fingerprint(string fileName, byte[] content)
     {
-        var reference = DateTime.SpecifyKind(fileLastWriteTime, DateTimeKind.Unspecified);
-        return new[] { -1, 0, 1 }
-            .Select(d => reference.Date.AddDays(d) + time.ToTimeSpan())
-            .MinBy(candidate => (candidate - reference).Duration());
+        var name = Encoding.UTF8.GetBytes(fileName.ToLowerInvariant() + "\n");
+        return Convert.ToHexString(SHA256.HashData([.. name, .. content]));
     }
 }

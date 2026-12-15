@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "ZeissFileWatcher (local)": {
+      "commandName": "Project",
+      "environmentVariables": {
+        "DOTNET_ENVIRONMENT": "Development"
+      }
+    }
+  }
+}

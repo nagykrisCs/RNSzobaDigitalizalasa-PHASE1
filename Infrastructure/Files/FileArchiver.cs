@@ -1,51 +1,54 @@
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using ZeissFileWatcher.Infrastructure.Configuration;
 
 namespace ZeissFileWatcher.Infrastructure.Files;
 
 /// <summary>
-/// Moves processed files out of the watched folders – only ever AFTER the data was saved.
-///   Archive: ArchiveFolder\{machine}\{yyyy-MM-dd}\{file name}
-///   Invalid files: ArchiveFolder\_errors\{file name} + a .reason.txt next to it
-/// Failures (e.g. no permission on the network share) are reported, never thrown: the data is already saved.
+/// Handles a source file AFTER its data was durably stored. Default: Keep (nothing happens) – moving or deleting
+/// CALYPSO's files must first be confirmed as allowed. Failures (e.g. no permission on a share) are logged, never
+/// thrown: the data is already safe in the database.
+///   Archive: ArchiveFolder\{machine}\{yyyy-MM-dd}\{file}       Invalid files: ArchiveFolder\_errors\{file} + .reason.txt
 /// </summary>
-public sealed class FileArchiver(AppSettings settings)
+public sealed class FileArchiver(IOptions<MonitoringOptions> options, ILogger<FileArchiver> logger)
 {
-    /// <returns>A short description for the console ("archived → …", "kept", "deleted"), or null if it failed.</returns>
-    public string? AfterSuccess(string path, string machineNumber, DateTime timestamp)
+    private readonly MonitoringOptions _options = options.Value;
+
+    /// <returns>Short description for the log, or null if nothing was done.</returns>
+    public string? AfterSuccess(string path, string machineNumber, DateTime? eventTime)
     {
         try
         {
-            switch (settings.AfterProcessing)
+            switch (_options.AfterProcessing)
             {
-                case AfterProcessingAction.Keep:
-                    return "kept in place";
                 case AfterProcessingAction.Delete:
                     File.Delete(path);
                     return "deleted";
+                case AfterProcessingAction.Archive:
+                    var day = (eventTime ?? DateTime.Now).ToString("yyyy-MM-dd");
+                    return "archived → " + MoveInto(path, Path.Combine(_options.ArchiveFolder, Safe(machineNumber), day));
                 default:
-                    var target = Path.Combine(settings.ArchiveFolder, Safe(machineNumber), timestamp.ToString("yyyy-MM-dd"));
-                    return "archived → " + MoveInto(path, target);
+                    return null;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"Data saved, but {Path.GetFileName(path)} could not be {settings.AfterProcessing.ToString().ToLowerInvariant()}d: {ex.Message}");
+            logger.LogWarning("Data saved, but {File} could not be {Action}d: {Message}", Path.GetFileName(path), _options.AfterProcessing.ToString().ToLowerInvariant(), ex.Message);
             return null;
         }
     }
 
-    /// <summary>Invalid file: moved aside (Archive/Delete mode) so it does not block the folder; kept in Keep mode.</summary>
-    public void AfterFailure(string path, string reason)
+    public void AfterInvalid(string path, string reason)
     {
-        if (settings.AfterProcessing == AfterProcessingAction.Keep) return;
+        if (_options.AfterProcessing == AfterProcessingAction.Keep) return;
         try
         {
-            var moved = MoveInto(path, Path.Combine(settings.ArchiveFolder, "_errors"));
+            var moved = MoveInto(path, Path.Combine(_options.ArchiveFolder, "_errors"));
             File.WriteAllText(moved + ".reason.txt", reason);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Log.Warn($"Invalid file {Path.GetFileName(path)} could not be moved to the error folder: {ex.Message}");
+            logger.LogWarning("Invalid file {File} could not be moved to the error folder: {Message}", Path.GetFileName(path), ex.Message);
         }
     }
 
@@ -54,7 +57,7 @@ public sealed class FileArchiver(AppSettings settings)
         Directory.CreateDirectory(folder);
         var target = Path.Combine(folder, Path.GetFileName(path));
         if (File.Exists(target))   // same DMC measured again → keep both copies
-            target = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(path)}_{DateTime.Now:HHmmssfff}{Path.GetExtension(path)}");
+            target = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(path)}_{DateTime.Now:yyyyMMddHHmmssfff}{Path.GetExtension(path)}");
         File.Move(path, target);
         return target;
     }

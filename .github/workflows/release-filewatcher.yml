@@ -39,22 +39,18 @@ jobs:
       - name: Publish self-contained EXE
         run: dotnet publish ZeissFileWatcher.csproj -c Release -r win-x64 -p:Version=${{ steps.v.outputs.version }} -o publish
 
-      - name: Smoke test the EXE
+      - name: Smoke test the EXE (no database needed)
         shell: pwsh
         run: |
           $test = Join-Path $env:RUNNER_TEMP 'smoke'
           New-Item -ItemType Directory -Force -Path $test | Out-Null
-          @{
-            Folders    = @(@{ Path = "$test\192161"; MachineNumber = '192161' })
-            ArchiveFolder = "$test\Archive"
-            DataFile   = "$test\Data\measurements.json"
-            LogFolder  = "$test\Logs"
-          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 "$test\appsettings.json"
+          @{ Monitoring = @{ Folders = @(@{ Path = "$test\192161"; MachineNumber = '192161' }) } } |
+            ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 "$test\appsettings.json"
           $exe = (Resolve-Path publish\ZeissFileWatcher.exe).Path
           Push-Location $test
+          & $exe --version;           if ($LASTEXITCODE -ne 0) { throw "--version failed" }
           & $exe --create-test-files; if ($LASTEXITCODE -ne 0) { throw "--create-test-files failed" }
           if ((Get-ChildItem "$test\192161\*.txt").Count -ne 2) { throw "test files were not created" }
-          & $exe --list;              if ($LASTEXITCODE -ne 0) { throw "--list failed" }
           Pop-Location
 
       - name: Package
@@ -72,18 +68,19 @@ jobs:
         run: |
           $version = '${{ steps.v.outputs.version }}'
           $notes = @"
-          **ZEISS CALYPSO file watcher – phase 1 prototype** (Windows 64-bit)
+          **ZEISS CALYPSO measurement tracking** (Windows 64-bit)
 
-          Watches one folder per measuring machine for ``{DMC}start.txt`` / ``{DMC}end.txt``, pairs them into
-          measurements (T3 start, T4 end), saves them to a local data file and archives the TXT files.
+          Watches the CALYPSO folders for ``{DMC}start.txt`` / ``{DMC}end.txt``, stores every event in SQL Server,
+          pairs them into measurements and calculates the actual measurement duration.
 
           **How to use**
           1. Download ``ZeissFileWatcher-$version-win-x64.zip`` and unzip it into a folder.
-          2. Edit ``appsettings.json`` (machine folders, archive folder, data file).
-          3. Run ``ZeissFileWatcher.exe`` (stop with Ctrl+C). Other commands: ``ZeissFileWatcher.exe --list``,
-             ``ZeissFileWatcher.exe --create-test-files``.
+          2. Edit ``appsettings.json`` (machine folders) and set the connection string as environment variable
+             ``ConnectionStrings__MeasurementDb`` (never in the file).
+          3. Create the schema once with ``sql/CreateSchema.sql`` (database owner), then run ``ZeissFileWatcher.exe``
+             (Ctrl+C to stop) or install it as a Windows Service – see README.md.
 
-          No .NET installation needed – the runtime is included in the EXE. No database yet (local JSON file).
+          No .NET installation needed – the runtime is included in the EXE.
           "@
           gh release create '${{ steps.v.outputs.tag }}' "ZeissFileWatcher-$version-win-x64.zip" `
             --title "ZeissFileWatcher $version" --notes $notes --target $env:GITHUB_SHA

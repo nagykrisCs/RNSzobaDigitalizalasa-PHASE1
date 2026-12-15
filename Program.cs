@@ -1,112 +1,64 @@
+using System.Reflection;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using ZeissFileWatcher.Application;
-using ZeissFileWatcher.Domain;
-using ZeissFileWatcher.Infrastructure;
 using ZeissFileWatcher.Infrastructure.Configuration;
 using ZeissFileWatcher.Infrastructure.Files;
+using ZeissFileWatcher.Infrastructure.Hosting;
 using ZeissFileWatcher.Infrastructure.Persistence;
 
 // =============================================================================================
-// ZEISS CALYPSO measurement collector – phase 1 prototype
+// ZEISS CALYPSO measurement tracking – background service
 //
-// Watches one folder per machine for {DMC}start.txt / {DMC}end.txt, pairs them into measurements
-// (T3 start, T4 end), saves them, then archives the TXT files.
+//   dotnet run                          watch the folders continuously (Ctrl+C to stop)
+//   dotnet run -- --once                process everything currently in the folders, then exit
+//   dotnet run -- --list                show the latest measurements from the database
+//   dotnet run -- --migrate             create / update the database schema (local development only!)
+//   dotnet run -- --create-test-files   write a sample START + END file into the first folder
 //
-//   dotnet run                          watch (Ctrl+C to stop)
-//   dotnet run -- --list                show the stored measurements
-//   dotnet run -- --create-test-files   write a sample start + end file into the first folder
-// Settings: appsettings.json
+// Installed as a Windows Service it runs without a logged-in user (see README).
+// Configuration: appsettings.json (+ appsettings.Development.json, user secrets, environment variables).
 // =============================================================================================
 
-var settingsPath = File.Exists("appsettings.json") ? "appsettings.json" : Path.Combine(AppContext.BaseDirectory, "appsettings.json");
-AppSettings settings;
-try
-{
-    settings = AppSettings.Load(settingsPath);
-}
-catch (Exception ex)
-{
-    Console.Error.WriteLine($"Cannot read {settingsPath}: {ex.Message}");
-    return 1;
-}
+var builder = Host.CreateApplicationBuilder(args);
+var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "dev";
 
-Log.Configure(settings.LogFolder);
-var repository = new JsonMeasurementRepository(settings.DataFile);
-
-if (args.Contains("--list"))
-{
-    PrintTable(repository.GetAll());
-    return 0;
-}
+if (args.Contains("--version")) { Console.WriteLine(version); return 0; }
 
 if (args.Contains("--create-test-files"))
 {
-    CreateTestFiles(settings.Folders[0]);
+    var folder = builder.Configuration.GetSection(MonitoringOptions.SectionName).Get<MonitoringOptions>()?.Folders.FirstOrDefault()
+                 ?? throw new InvalidOperationException("No folder configured under Monitoring:Folders.");
+    TestFiles.CreatePair(folder);
     return 0;
 }
 
-var recorder = new MeasurementRecorder(repository, settings.MaxMeasurementDuration);
+builder.Services.AddWindowsService(o => o.ServiceName = "ZEISS Measurement Tracking");
+builder.Services.AddMeasurementTracking(builder.Configuration);
 
-// Saves one event and prints what happened. Returns false if saving failed → the file is kept and retried.
-bool Handle(MeasurementFileEvent e)
+if (args.Contains("--list") || args.Contains("--migrate") || args.Contains("--once"))
 {
-    try
-    {
-        var result = recorder.Record(e);
-        var m = result.Measurement;
-        var when = $"{e.Timestamp:yyyy-MM-dd HH:mm:ss}{(e.DateWasInferred ? " (date from file time)" : "")}";
-        var outcome = result.Outcome switch
-        {
-            RecordOutcome.Started => $"measurement #{m.Id} started",
-            RecordOutcome.Completed => $"measurement #{m.Id} completed, duration {m.Duration:hh\\:mm\\:ss}",
-            RecordOutcome.CompletedLateStart => $"start added to measurement #{m.Id} (end came first), duration {m.Duration:hh\\:mm\\:ss}",
-            RecordOutcome.EndWithoutStart => $"no matching start → measurement #{m.Id} saved as EndWithoutStart",
-            _ => $"already stored (measurement #{m.Id}) – skipped"
-        };
+    using var host = builder.Build();
+    using var scope = host.Services.CreateScope();
+    var ct = CancellationToken.None;
 
-        Log.Block($"[{e.MachineNumber}] {e.Kind.ToString().ToUpperInvariant(),-5} DMC {e.DmcCode}  {when}\n         → {outcome}");
-        if (result.Replaced is { } old)
-            Log.Warn($"Measurement #{old.Id} (same DMC, same machine) never got an end file → marked StartWithoutEnd.");
-        return true;
-    }
-    catch (Exception ex)
+    if (args.Contains("--migrate"))
     {
-        Log.Error($"Could not save {e.FileName}: {ex.Message.TrimEnd('.')}. The file stays and will be retried.");
-        return false;
+        await scope.ServiceProvider.GetRequiredService<MeasurementDbContext>().Database.MigrateAsync(ct);
+        Console.WriteLine("Database schema is up to date.");
     }
+    if (args.Contains("--once"))
+        await host.Services.GetRequiredService<FolderWatcher>().RunOnceAsync(ct);
+    if (args.Contains("--list"))
+        TestFiles.PrintTable(await scope.ServiceProvider.GetRequiredService<IMeasurementStore>().GetLatestAsync(50, ct));
+    return 0;
 }
 
-using var cts = new CancellationTokenSource();
-Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
-
-var version = typeof(MeasurementRecorder).Assembly.GetName().Version?.ToString(3) ?? "dev";
-Log.Info($"ZEISS file watcher {version} | settings: {Path.GetFullPath(settingsPath)}");
-Log.Info($"Watching {settings.Folders.Count} folder(s): {string.Join(", ", settings.Folders.Select(f => f.Path))}");
-Log.Info($"After saving: {settings.AfterProcessing}{(settings.AfterProcessing == AfterProcessingAction.Archive ? $" → {settings.ArchiveFolder}" : "")} | data: {repository.FilePath} | Ctrl+C to stop");
-
-using var watcher = new FolderWatcher(settings, new FileArchiver(settings), Handle);
-await watcher.RunAsync(cts.Token);
-Log.Info("Stopped.");
+builder.Services.AddHostedService<MeasurementWorker>();
+using var app = builder.Build();
+app.Services.GetRequiredService<ILogger<Program>>().LogInformation("ZEISS measurement tracking {Version} ({Environment})", version, builder.Environment.EnvironmentName);
+await app.RunAsync();
 return 0;
-
-// ---------------------------------------------------------------------------------------------
-
-static void PrintTable(IReadOnlyList<CalypsoMeasurement> rows)
-{
-    Console.WriteLine($"{"Id",4}  {"Machine",-8} {"DMC",-36} {"Start (T3)",-19}  {"End (T4)",-19}  {"Duration",8}  Status");
-    Console.WriteLine(new string('-', 120));
-    foreach (var m in rows)
-        Console.WriteLine($"{m.Id,4}  {m.MachineNumber,-8} {m.DmcCode,-36} {m.StartedAt,-19:yyyy-MM-dd HH:mm:ss}  {m.FinishedAt,-19:yyyy-MM-dd HH:mm:ss}  {m.Duration,8:hh\\:mm\\:ss}  {m.Status}");
-    Console.WriteLine($"{rows.Count} measurement(s)");
-}
-
-static void CreateTestFiles(WatchFolder folder)
-{
-    Directory.CreateDirectory(folder.Path);
-    var machine = folder.MachineNumber ?? "192161";
-    var dmc = $"99999900000000000000z{DateTime.Now:yyMMddHHmmss}00";       // fictive DMC
-    var start = DateTime.Now.AddMinutes(-6);
-    var end = DateTime.Now;
-    File.WriteAllText(Path.Combine(folder.Path, dmc + "start.txt"), $"{start:HH:mm:ss}\t{machine}\r\n");
-    File.WriteAllText(Path.Combine(folder.Path, dmc + "end.txt"), $"{end:HH:mm:ss}\t{machine}\r\n");
-    Console.WriteLine($"Created {dmc}start.txt and {dmc}end.txt in {folder.Path}");
-}

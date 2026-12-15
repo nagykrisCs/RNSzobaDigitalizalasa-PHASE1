@@ -1,62 +1,68 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using ZeissMeasurementTracking.Application.Options;
-using ZeissMeasurementTracking.Common;
-using ZeissMeasurementTracking.Infrastructure.Calypso;
-using ZeissMeasurementTracking.Infrastructure.Estimation;
-using ZeissMeasurementTracking.Infrastructure.Logging;
-using ZeissMeasurementTracking.Infrastructure.Persistence;
 
-namespace ZeissMeasurementTracking.Infrastructure.Configuration;
+namespace ZeissFileWatcher.Infrastructure.Configuration;
 
-/// <summary>
-/// Az appsettings.json teljes tartalma, szekciónként. Egyetlen beállításfájl van az egész alkalmazáshoz.
-///
-/// Beolvasás System.Text.Json-nal (a .NET része). Minden szekció és mező opcionális: ami hiányzik,
-/// az alapértelmezett értéket kapja. A "Logging" szekciót az ASP.NET Core saját maga olvassa
-/// (a keretrendszer naplózási szintjei); a mi fájlnaplónk beállítása az "AppLog".
-/// </summary>
+/// <summary>What happens to a TXT file after its data was saved successfully.</summary>
+public enum AfterProcessingAction
+{
+    /// <summary>Move it to ArchiveFolder\{machine}\{date}\ (default).</summary>
+    Archive,
+
+    /// <summary>Leave it where it is (testing only: it will be read again after every restart, then skipped as duplicate).</summary>
+    Keep,
+
+    /// <summary>Delete it.</summary>
+    Delete
+}
+
+/// <summary>One watched folder = one machine.</summary>
+public sealed class WatchFolder
+{
+    public string Path { get; init; } = string.Empty;
+
+    /// <summary>Used when the file itself contains no machine number. Optional.</summary>
+    public string? MachineNumber { get; init; }
+}
+
+/// <summary>appsettings.json – read with System.Text.Json (built into .NET, no NuGet).</summary>
 public sealed class AppSettings
 {
-    /// <summary>Webszerver: cím, frissítés, demo mód.</summary>
-    public WebSettings Web { get; init; } = new();
+    public List<WatchFolder> Folders { get; init; } = [];
+    public AfterProcessingAction AfterProcessing { get; init; } = AfterProcessingAction.Archive;
+    public string ArchiveFolder { get; init; } = @"C:\ZeissTest\Archive";
 
-    /// <summary>A mérőszoba elrendezése (gépek a térképen).</summary>
-    public RoomLayoutOptions Room { get; init; } = new();
+    /// <summary>The local "database" of the prototype (later replaced by the MS SQL table).</summary>
+    public string DataFile { get; init; } = @"C:\ZeissTest\Data\measurements.json";
 
-    /// <summary>Hátralévő idő becslése (DMC → alkatrész, mintaszám, túllépés).</summary>
-    public EstimationOptions Estimation { get; init; } = new();
+    /// <summary>Log file folder (one file per day). Empty = console only.</summary>
+    public string LogFolder { get; init; } = @"C:\ZeissTest\Logs";
 
-    /// <summary>A vállalati ciklusidő-adatbázis exportja (CSV).</summary>
-    public ReferenceCycleTimeOptions CycleTimeDatabase { get; init; } = new();
+    /// <summary>An end is never paired with a start older than this.</summary>
+    public TimeSpan MaxMeasurementDuration { get; init; } = TimeSpan.FromHours(12);
 
-    /// <summary>START.txt / ZARAS.txt figyelése.</summary>
-    public CalypsoMonitorOptions CalypsoMonitor { get; init; } = new();
+    /// <summary>Safety net next to the FileSystemWatcher: how often every folder is checked.</summary>
+    public TimeSpan RescanInterval { get; init; } = TimeSpan.FromSeconds(5);
 
-    /// <summary>START/ZARAS párosítás és dátum-kikövetkeztetés.</summary>
-    public CalypsoIngestionOptions Ingestion { get; init; } = new();
+    /// <summary>Locked / empty / half-written files are retried this often …</summary>
+    public TimeSpan RetryDelay { get; init; } = TimeSpan.FromMilliseconds(500);
 
-    /// <summary>Adattárolás. Jelenleg JSON-fájl; később SQL Server (EF Core) – akkor ide kerül a kapcsolati sztring.</summary>
-    public JsonStoreOptions Storage { get; init; } = new();
-
-    /// <summary>Az alkalmazás saját napló(fájl)ja.</summary>
-    public LoggingOptions AppLog { get; init; } = new();
-
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
+    /// <summary>… and this many times, before the file is treated as invalid.</summary>
+    public int MaxReadAttempts { get; init; } = 20;
 
     public static AppSettings Load(string path)
     {
-        if (!File.Exists(path))
-            throw new FileNotFoundException($"A beállításfájl ({AppConstants.SettingsFileName}) nem található: {Path.GetFullPath(path)}", path);
-
         using var stream = File.OpenRead(path);
-        return JsonSerializer.Deserialize<AppSettings>(stream, SerializerOptions)
-               ?? throw new InvalidDataException($"Üres beállításfájl: {path}");
+        var settings = JsonSerializer.Deserialize<AppSettings>(stream, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = true,
+            ReadCommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+            Converters = { new JsonStringEnumConverter() }
+        }) ?? throw new InvalidDataException($"Empty settings file: {path}");
+
+        if (settings.Folders.Count == 0 || settings.Folders.Any(f => string.IsNullOrWhiteSpace(f.Path)))
+            throw new InvalidDataException("appsettings.json: at least one folder with a \"Path\" is required under \"Folders\".");
+        return settings;
     }
 }

@@ -1,4 +1,4 @@
-# Builds the ZEISS file watcher (ZeissFileWatcher/) as a self-contained Windows EXE and publishes a GitHub Release.
+# Builds the ZEISS file watcher as a self-contained Windows EXE and publishes a GitHub Release.
 #
 # Trigger: push a tag like  filewatcher-v0.1.0   (git tag filewatcher-v0.1.0 && git push origin filewatcher-v0.1.0)
 #      or: Actions tab → "Release ZeissFileWatcher" → Run workflow → enter a version.
@@ -37,7 +37,7 @@ jobs:
           "tag=filewatcher-v$version" >> $env:GITHUB_OUTPUT
 
       - name: Publish self-contained EXE
-        run: dotnet publish ZeissFileWatcher/ZeissFileWatcher.csproj -c Release -r win-x64 -p:Version=${{ steps.v.outputs.version }} -o publish
+        run: dotnet publish ZeissFileWatcher.csproj -c Release -r win-x64 -p:Version=${{ steps.v.outputs.version }} -o publish
 
       - name: Smoke test the EXE
         shell: pwsh
@@ -60,9 +60,9 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          Copy-Item ZeissFileWatcher/README.md publish/
-          Copy-Item ZeissFileWatcher/docs publish/docs -Recurse
-          Copy-Item ZeissFileWatcher/sql publish/sql -Recurse
+          Copy-Item README.md publish/
+          Copy-Item docs publish/docs -Recurse
+          Copy-Item sql publish/sql -Recurse
           Compress-Archive -Path publish/* -DestinationPath "ZeissFileWatcher-${{ steps.v.outputs.version }}-win-x64.zip"
 
       - name: Create GitHub release

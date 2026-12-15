@@ -3,11 +3,3 @@ obj/
 .vs/
 .vscode/
 *.user
-TestResults/
-
-# futás közben keletkező mappák (lásd appsettings.json)
-calypso-export/
-calypso-work/
-data/
-logs/
-.offline-nuget-source/

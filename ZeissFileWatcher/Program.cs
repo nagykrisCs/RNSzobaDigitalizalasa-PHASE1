@@ -78,6 +78,8 @@ bool Handle(MeasurementFileEvent e)
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
+var version = typeof(MeasurementRecorder).Assembly.GetName().Version?.ToString(3) ?? "dev";
+Log.Info($"ZEISS file watcher {version} | settings: {Path.GetFullPath(settingsPath)}");
 Log.Info($"Watching {settings.Folders.Count} folder(s): {string.Join(", ", settings.Folders.Select(f => f.Path))}");
 Log.Info($"After saving: {settings.AfterProcessing}{(settings.AfterProcessing == AfterProcessingAction.Archive ? $" → {settings.ArchiveFolder}" : "")} | data: {repository.FilePath} | Ctrl+C to stop");
 

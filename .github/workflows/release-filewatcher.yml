@@ -1,0 +1,89 @@
+# Builds the ZEISS file watcher (ZeissFileWatcher/) as a self-contained Windows EXE and publishes a GitHub Release.
+#
+# Trigger: push a tag like  filewatcher-v0.1.0   (git tag filewatcher-v0.1.0 && git push origin filewatcher-v0.1.0)
+#      or: Actions tab → "Release ZeissFileWatcher" → Run workflow → enter a version.
+name: Release ZeissFileWatcher
+
+on:
+  push:
+    tags: ['filewatcher-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 0.1.1'
+        required: true
+
+permissions:
+  contents: write   # needed to create the release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Version
+        id: v
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME -replace '^filewatcher-v', '' }
+          else { $version = '${{ inputs.version }}' }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3, got '$version'" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=filewatcher-v$version" >> $env:GITHUB_OUTPUT
+
+      - name: Publish self-contained EXE
+        run: dotnet publish ZeissFileWatcher/ZeissFileWatcher.csproj -c Release -r win-x64 -p:Version=${{ steps.v.outputs.version }} -o publish
+
+      - name: Smoke test the EXE
+        shell: pwsh
+        run: |
+          $test = Join-Path $env:RUNNER_TEMP 'smoke'
+          New-Item -ItemType Directory -Force -Path $test | Out-Null
+          @{
+            Folders    = @(@{ Path = "$test\192161"; MachineNumber = '192161' })
+            ArchiveFolder = "$test\Archive"
+            DataFile   = "$test\Data\measurements.json"
+            LogFolder  = "$test\Logs"
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 "$test\appsettings.json"
+          $exe = (Resolve-Path publish\ZeissFileWatcher.exe).Path
+          Push-Location $test
+          & $exe --create-test-files; if ($LASTEXITCODE -ne 0) { throw "--create-test-files failed" }
+          if ((Get-ChildItem "$test\192161\*.txt").Count -ne 2) { throw "test files were not created" }
+          & $exe --list;              if ($LASTEXITCODE -ne 0) { throw "--list failed" }
+          Pop-Location
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item ZeissFileWatcher/README.md publish/
+          Copy-Item ZeissFileWatcher/docs publish/docs -Recurse
+          Copy-Item ZeissFileWatcher/sql publish/sql -Recurse
+          Compress-Archive -Path publish/* -DestinationPath "ZeissFileWatcher-${{ steps.v.outputs.version }}-win-x64.zip"
+
+      - name: Create GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = '${{ steps.v.outputs.version }}'
+          $notes = @"
+          **ZEISS CALYPSO file watcher – phase 1 prototype** (Windows 64-bit)
+
+          Watches one folder per measuring machine for ``{DMC}start.txt`` / ``{DMC}end.txt``, pairs them into
+          measurements (T3 start, T4 end), saves them to a local data file and archives the TXT files.
+
+          **How to use**
+          1. Download ``ZeissFileWatcher-$version-win-x64.zip`` and unzip it into a folder.
+          2. Edit ``appsettings.json`` (machine folders, archive folder, data file).
+          3. Run ``ZeissFileWatcher.exe`` (stop with Ctrl+C). Other commands: ``ZeissFileWatcher.exe --list``,
+             ``ZeissFileWatcher.exe --create-test-files``.
+
+          No .NET installation needed – the runtime is included in the EXE. No database yet (local JSON file).
+          "@
+          gh release create '${{ steps.v.outputs.tag }}' "ZeissFileWatcher-$version-win-x64.zip" `
+            --title "ZeissFileWatcher $version" --notes $notes --target $env:GITHUB_SHA
